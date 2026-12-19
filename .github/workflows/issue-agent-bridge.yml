@@ -1,0 +1,484 @@
+# Bridge from GitHub events to the cloud issue agent (flows/issue-agent.md).
+# Copy to .github/workflows/issue-agent-bridge.yml in the target repository.
+#
+# Claude Code routine GitHub triggers cover pull request and release events only,
+# so this workflow forwards only the configured owner's /agent comments to the routine's
+# API trigger. It runs no model and passes only a pointer to the event; the agent
+# re-reads and re-verifies the comment itself.
+#
+# Repository settings (Settings > Secrets and variables > Actions):
+#   secret   CLAUDE_ROUTINE_TOKEN  API trigger token of the routine (generated at claude.ai/code/routines)
+#   variable CLAUDE_ROUTINE_ID     routine id, trig_...
+#   variable AGENT_OWNER           the only GitHub login allowed to issue commands
+#
+# Keep CLAUDE_ROUTINE_TOKEN as a secret of the environment `issue-agent` (Settings >
+# Environments) whose deployment branches are limited to the default branch, and
+# delete the repository-level copy. The dispatch job names that environment, so a
+# workflow pushed to any other branch cannot read the token. A repository-level
+# secret still works, but every branch's workflows can read it.
+name: issue-agent-bridge
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  # Serialize redelivery without blocking status/stop behind another startup watch.
+  group: issue-agent-${{ github.event.comment.id }}
+  cancel-in-progress: false
+
+jobs:
+  fire:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Only the default branch may deploy to this environment; it holds the routine token.
+    environment: issue-agent
+    permissions:
+      issues: write
+      pull-requests: write  # Write the receipt and delete the startup acknowledgement in PR conversations.
+    # Agent comments carry "<!-- issue-agent" and never start with /agent, so the
+    # agent cannot trigger itself even though it posts as the owner. The app check
+    # excludes comments the cloud agent (app `claude`) or any other app posts as the
+    # owner. Local sessions, the local issue agent and the self-development broker
+    # post as the owner without an app: their markers ("<!-- issue-agent",
+    # "<!-- autodev") and the broker's refusal of comments starting with /agent are
+    # what keep them from dispatching.
+    if: >-
+      github.event_name == 'issue_comment'
+      && github.event.action == 'created'
+      && vars.AGENT_OWNER != ''
+      && github.event.comment.user.type == 'User'
+      && github.event.comment.user.login == vars.AGENT_OWNER
+      && github.event.comment.performed_via_github_app == null
+      && startsWith(github.event.comment.body, '/agent')
+      && !contains(github.event.comment.body, '<!-- issue-agent')
+      && !contains(github.event.comment.body, '<!-- autodev')
+    steps:
+      # No checkout: comments and PR code never become executable runner code.
+      - name: Dispatch and confirm startup
+        id: dispatch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_OWNER: ${{ vars.AGENT_OWNER }}
+          ROUTINE_TOKEN: ${{ secrets.CLAUDE_ROUTINE_TOKEN }}
+          ROUTINE_ID: ${{ vars.CLAUDE_ROUTINE_ID }}
+        shell: python
+        run: |
+          import datetime
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def request(method, url, token, body=None, anthropic=False):
+              headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+              if anthropic:
+                  headers["anthropic-version"] = "2023-06-01"
+              else:
+                  headers.update({"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"})
+              req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
+                                           headers=headers, method=method)
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as response:
+                      data = response.read()
+                      try:
+                          parsed = json.loads(data) if data else None
+                      except (ValueError, UnicodeError):
+                          parsed = None
+                      return response.status, parsed, response.headers
+              except urllib.error.HTTPError as error:
+                  # Never print API bodies, which may contain sensitive account details.
+                  return error.code, None, error.headers
+
+          def main():
+              env = os.environ
+              with open(env["GITHUB_EVENT_PATH"]) as handle:
+                  event = json.load(handle)
+              kind, repo = env["GITHUB_EVENT_NAME"], env["GITHUB_REPOSITORY"]
+              owner = env.get("AGENT_OWNER", "")
+              if kind != "issue_comment" or not owner:
+                  return
+              source = event["comment"]
+              user = source.get("user") or {}
+              body = source.get("body") or ""
+              if (event.get("action") != "created" or user.get("type") != "User"
+                      or user.get("login") != owner
+                      # Fail closed: GitHub always sends this key, null for a comment the owner typed.
+                      or "performed_via_github_app" not in source or source["performed_via_github_app"] is not None
+                      or not re.match(r"^/agent(?:\s|$)", body)
+                      or "<!-- issue-agent" in body or "<!-- autodev" in body):
+                  return
+              number = event["issue"]["number"]
+
+              api = f"{env['GITHUB_API_URL']}/repos/{repo}"
+              run_url = f"{env['GITHUB_SERVER_URL']}/{repo}/actions/runs/{env['GITHUB_RUN_ID']}"
+              marker = f"<!-- issue-agent:bridge event={kind} id={source['id']} -->"
+              comment_id = None
+              reaction_marker = ""
+
+              def github(method, path, body=None):
+                  code, data, _ = request(method, api + path, env["GH_TOKEN"], body)
+                  if not 200 <= code < 300:
+                      raise RuntimeError(f"GitHub API returned HTTP {code}")
+                  return data
+
+              def comments(since=None, deadline=None):
+                  query = "per_page=100"
+                  if since:
+                      query += "&since=" + urllib.parse.quote(since, safe="")
+                  for page in range(1, 101):
+                      if deadline is not None and time.monotonic() >= deadline:
+                          return
+                      batch = github("GET", f"/issues/{number}/comments?{query}&page={page}")
+                      yield from batch
+                      if len(batch) < 100:
+                          return
+                  raise RuntimeError("Comment pagination limit reached")
+
+              def status(message, run_link=True):
+                  nonlocal comment_id
+                  text = f"{message}\n\n[Bridge run]({run_url})." if run_link else message
+                  data = {"body": f"{marker}\n{reaction_marker}{text}"}
+                  if comment_id is None:
+                      comment_id = github("POST", f"/issues/{number}/comments", data)["id"]
+                  else:
+                      github("PATCH", f"/issues/comments/{comment_id}", data)
+
+              PUBLIC_SESSION_PREFIXES = {"session", "sess", "cse", "https://claude.ai/code/session",
+                                         "https://claude.ai/code/cse"}
+              # The fire response returns cse_ IDs; agents report session_ URLs. Accept only these.
+              SESSION_ID = r"(?:cse|session)_[A-Za-z0-9]+"
+              SESSION_URL = r"https://claude\.ai/code/" + SESSION_ID
+              PUBLIC_CONTENT_TYPES = {"application/json", "text/event-stream", "text/plain", "text/html"}
+
+              def char_classes(text):
+                  return "".join(label for label, pattern in (
+                      ("a", r"[A-Za-z]"), ("9", r"[0-9]"), ("_", r"_"), ("-", r"-"),
+                      ("/", r"[:/.]"), ("?", r"[^A-Za-z0-9_:/.-]")) if re.search(pattern, text))
+
+              def fire_response_shape(value, depth=0, in_session=False):
+                  # Shape only, never values. A key is printed only when it looks like a schema
+                  # field name; any other key (an ID, an email) appears as its length and
+                  # character classes. Strings under a field that mentions a session show a known
+                  # public prefix (any other prefix is "other"), the length and the character
+                  # classes. Nothing printed can start or inject a workflow command.
+                  if not isinstance(value, dict):
+                      return type(value).__name__
+                  keys = sorted(value, key=lambda k: ("session" not in str(k).lower(), str(k)))
+                  parts = []
+                  for key in keys[:20]:
+                      raw_key, item = str(key), value[key]
+                      if re.fullmatch(r"[a-z][a-z_]{0,39}", raw_key):
+                          name = raw_key
+                      else:
+                          name = f"<key len={len(raw_key)} chars={char_classes(raw_key)}>"
+                      session = in_session or "session" in raw_key.lower()
+                      if isinstance(item, dict) and depth < 1:
+                          parts.append(f"{name}={{{fire_response_shape(item, depth + 1, session)}}}")
+                      elif isinstance(item, str) and session:
+                          raw = item.split("_", 1)[0] if "_" in item else ""
+                          head = raw if raw in PUBLIC_SESSION_PREFIXES else ("other" if raw else "")
+                          parts.append(f"{name}=str(prefix={head},len={len(item)},chars={char_classes(item)})")
+                      else:
+                          parts.append(f"{name}={type(item).__name__}")
+                  if len(keys) > 20:
+                      parts.append(f"+{len(keys) - 20} more")
+                  return ", ".join(parts)
+
+              def acknowledged_session(text):
+                  # Copy only an exact Claude session URL; any other link falls back to the routine.
+                  for candidate in re.findall(r"https?://[^\s<>()\[\]\"'`]+", text):
+                      candidate = candidate.rstrip(".,;:!?*")
+                      if re.fullmatch(SESSION_URL, candidate):
+                          return candidate
+                  return ""
+
+              def delete_acknowledgement(ack_id):
+                  # Startup is already confirmed, so a failed delete is only a warning.
+                  # Never delete the owner's command or this receipt.
+                  if (not isinstance(ack_id, int) or isinstance(ack_id, bool) or ack_id <= 0
+                          or ack_id in (source["id"], comment_id)):
+                      print("::warning::Could not delete the startup acknowledgement.")
+                      return
+                  try:
+                      code, _, _ = request("DELETE", f"{api}/issues/comments/{ack_id}", env["GH_TOKEN"])
+                      if code in (204, 404):
+                          return
+                      detail = f" (HTTP {int(code)})"
+                  except Exception:
+                      detail = ""
+                  print(f"::warning::Could not delete the startup acknowledgement{detail}.")
+
+              # A receipt prevents duplicate sessions after Actions reruns, including ambiguous failures.
+              for comment in comments():
+                  user = comment.get("user") or {}
+                  if (user.get("login") == "github-actions[bot]" and user.get("type") == "Bot"
+                          and (comment.get("body") or "").splitlines()[:1] == [marker]):
+                      print("This event already has a bridge receipt; no second session was created.")
+                      return
+
+              since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=60)).isoformat()
+              status("👀 Command received. Waiting for Claude to confirm startup (up to 5 minutes).")
+              reaction_target = source["id"]
+              reaction_path = f"/issues/comments/{reaction_target}/reactions"
+              session = ""
+              session_known = False
+              fired = False
+              try:
+                  try:
+                      code, reaction, _ = request("POST", api + reaction_path, env["GH_TOKEN"], {"content": "eyes"})
+                      if code == 201:
+                          # Only remove a reaction created by this run, never a pre-existing one.
+                          with open(env["GITHUB_OUTPUT"], "a") as output:
+                              output.write(f"reaction_path={reaction_path}/{reaction['id']}\n")
+                          reaction_marker = f"<!-- issue-agent:reaction id={reaction['id']} -->\n"
+                      elif code != 200:
+                          print("::warning::Could not add the bridge reaction; continuing dispatch.")
+                  except Exception:
+                      print("::warning::Could not add the bridge reaction; continuing dispatch.")
+                  if not env.get("ROUTINE_TOKEN") or not re.fullmatch(r"trig_[A-Za-z0-9]+", env.get("ROUTINE_ID", "")):
+                      status("Launch blocked: configure the CLAUDE_ROUTINE_TOKEN secret of the `issue-agent` environment and the CLAUDE_ROUTINE_ID variable in this repository. Send a new command after fixing the configuration.")
+                      return
+                  text = (f"repo={repo} event={kind} number={number} "
+                          f"comment_id={source['id']} "
+                          f"bridge_comment_id={comment_id}")
+                  # Persist cleanup ownership before Claude can post its completion.
+                  status("👀 Command received. Waiting for Claude to confirm startup (up to 5 minutes).")
+                  fired = True
+                  code, response, headers = request(
+                      "POST", f"https://api.anthropic.com/v1/claude_code/routines/{env['ROUTINE_ID']}/fire",
+                      env["ROUTINE_TOKEN"], {"text": text}, anthropic=True)
+                  if code == 429:
+                      retry = headers.get("Retry-After", "")
+                      wait = f" Retry after {int(retry)} seconds." if re.fullmatch(r"[0-9]{1,8}", retry) else " Try again after the limit resets."
+                      status("Claude rejected the launch: the routine API rate limit was reached." + wait + " Send a new `/agent` command then; no automatic retry was made.")
+                      return
+                  if code != 200:
+                      certainty = "Launch rejected" if 400 <= code < 500 else "Launch not confirmed"
+                      status(f"{certainty}: Claude API returned HTTP {code}. Check the routine before sending a new command; no automatic retry was made.")
+                      return
+                  media = ((headers or {}).get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                  media = media if media in PUBLIC_CONTENT_TYPES else ("other" if media else "none")
+                  length = str((headers or {}).get("Content-Length") or "")
+                  length = length if re.fullmatch(r"[0-9]{1,9}", length) else "?"
+                  print(f"::notice::Routine fire response shape (content-type={media}, length={length}): "
+                        f"{fire_response_shape(response)}")
+                  fields = response if isinstance(response, dict) else {}
+                  url, session_id = fields.get("claude_code_session_url"), fields.get("claude_code_session_id")
+                  if not (isinstance(url, str) and re.fullmatch(SESSION_URL, url)):
+                      url = (f"https://claude.ai/code/{session_id}"
+                             if isinstance(session_id, str) and re.fullmatch(SESSION_ID, session_id) else "")
+                  if url:
+                      session = f"[Claude session]({url})"
+                      session_known = True
+                      status(f"Session created: {session}. Waiting for Claude to confirm startup (up to 5 minutes).")
+                  else:
+                      session = f"[Claude routine](https://claude.ai/code/routines/{env['ROUTINE_ID']})"
+                      status(f"Waiting for Claude to confirm startup (up to 5 minutes): {session}.")
+                  ack = f"<!-- issue-agent:started bridge_comment_id={comment_id} -->"
+                  deadline = time.monotonic() + 300
+                  while True:
+                      for comment in comments(since, deadline):
+                          if ((comment.get("user") or {}).get("type") == "User"
+                                  and (comment.get("user") or {}).get("login") == owner
+                                  and (comment.get("body") or "").splitlines()[:2] == ["<!-- issue-agent -->", ack]):
+                              link = session
+                              copied = "" if session_known else acknowledged_session(comment.get("body") or "")
+                              if copied:
+                                  link = f"[Claude session]({copied})"
+                              status(f"Claude confirmed startup: {link} · [Bridge run]({run_url}).", run_link=False)
+                              if reaction_marker:
+                                  with open(env["GITHUB_OUTPUT"], "a") as output:
+                                      output.write("keep_reaction=true\n")
+                              # The acknowledgement is temporary; the receipt now carries its link.
+                              delete_acknowledgement(comment.get("id"))
+                              return
+                      remaining = deadline - time.monotonic()
+                      if remaining <= 0:
+                          break
+                      time.sleep(min(15, remaining))
+                  status(f"Claude did not confirm startup within 5 minutes. {session}. "
+                         "A session usage limit or a startup problem may be blocking it. Open the session or routine for details. "
+                         "No automatic retry was made. If it is still running, wait; otherwise send a new `/agent` "
+                         "command after resolving the problem.")
+              except Exception:
+                  # Transport exceptions can embed URLs or account data; keep them out of logs.
+                  message = ("Launch or startup confirmation is uncertain." if fired else "The bridge could not prepare the launch.")
+                  status(f"{message} {session} Check the routine and this workflow before sending a new command; no automatic retry was made.")
+                  raise RuntimeError("Bridge failed; see its status comment.") from None
+
+          if __name__ == "__main__":
+              main()
+
+      - name: Clear the bridge reaction
+        if: ${{ always() && steps.dispatch.outputs.reaction_path != '' && steps.dispatch.outputs.keep_reaction != 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REACTION_PATH: ${{ steps.dispatch.outputs.reaction_path }}
+        shell: bash
+        run: |
+          # Failed or unconfirmed startup: remove only this run's reaction.
+          code=$(curl --silent --show-error --max-time 15 --request DELETE \
+            --header "Authorization: Bearer ${GH_TOKEN}" \
+            --header "Accept: application/vnd.github+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --output /dev/null --write-out '%{http_code}' \
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}${REACTION_PATH}")
+          if [ "$code" != 204 ] && [ "$code" != 404 ]; then
+            echo "::warning::Could not clear the bridge reaction (HTTP $code)."
+            exit 1
+          fi
+
+  complete:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write  # Remove the recorded reaction and collapse the receipt in PR conversations.
+    if: >-
+      github.event_name == 'issue_comment'
+      && github.event.action == 'created'
+      && vars.AGENT_OWNER != ''
+      && github.event.comment.user.type == 'User'
+      && github.event.comment.user.login == vars.AGENT_OWNER
+      && startsWith(github.event.comment.body, '<!-- issue-agent -->')
+      && contains(github.event.comment.body, '<!-- issue-agent:finished bridge_comment_id=')
+    steps:
+      - name: Clear the command reaction and collapse the receipt
+        id: cleanup
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AGENT_OWNER: ${{ vars.AGENT_OWNER }}
+        shell: python
+        run: |
+          import json
+          import os
+          import re
+          import urllib.error
+          import urllib.request
+
+          class GitHubError(RuntimeError):
+              pass
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          def request(method, url, token, body=None):
+              headers = {"Authorization": f"Bearer {token}",
+                         "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+              if body is not None:
+                  headers["Content-Type"] = "application/json"
+              req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(),
+                                           headers=headers, method=method)
+              try:
+                  with urllib.request.build_opener(NoRedirect).open(req, timeout=15) as response:
+                      data = response.read()
+                      return response.status, json.loads(data) if data else None, response.headers
+              except urllib.error.HTTPError as error:
+                  return error.code, None, error.headers
+
+          def main():
+              env = os.environ
+              with open(env["GITHUB_EVENT_PATH"]) as handle:
+                  event = json.load(handle)
+              owner = env.get("AGENT_OWNER", "")
+              if env["GITHUB_EVENT_NAME"] != "issue_comment" or not owner or event.get("action") != "created":
+                  return
+
+              def author(comment, login, user_type):
+                  user = comment.get("user") or {}
+                  return user.get("login") == login and user.get("type") == user_type
+
+              completion = event["comment"]
+              lines = (completion.get("body") or "").splitlines()
+              if not author(completion, owner, "User") or len(lines) < 2 or lines[0] != "<!-- issue-agent -->":
+                  return
+              match = re.fullmatch(r"<!-- issue-agent:finished bridge_comment_id=([1-9][0-9]*) -->", lines[1])
+              if not match:
+                  return
+              api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+              issue_url = f"{api}/issues/{event['issue']['number']}"
+
+              def github(method, path, stage):
+                  code, data, _ = request(method, api + path, env["GH_TOKEN"])
+                  if code == 404:
+                      return None
+                  if not 200 <= code < 300:
+                      raise GitHubError(f"GitHub {stage} ({method}) returned HTTP {int(code)}.")
+                  return data
+
+              receipt = github("GET", f"/issues/comments/{match[1]}", "read bridge receipt")
+              if (not receipt or receipt.get("issue_url") != issue_url
+                      or not author(receipt, "github-actions[bot]", "Bot")):
+                  return
+              lines = (receipt.get("body") or "").splitlines()
+              if len(lines) < 2:
+                  return
+              command = re.fullmatch(r"<!-- issue-agent:bridge event=issue_comment id=([1-9][0-9]*) -->", lines[0])
+              reaction = re.fullmatch(r"<!-- issue-agent:reaction id=([1-9][0-9]*) -->", lines[1])
+              if not command or not reaction:
+                  return
+              source = github("GET", f"/issues/comments/{command[1]}", "read source command")
+              if (not source or source.get("issue_url") != issue_url or not author(source, owner, "User")
+                      or not re.match(r"^/agent(?:\s|$)", source.get("body") or "")
+                      or "<!-- issue-agent" in (source.get("body") or "")):
+                  return
+              path = f"/issues/comments/{command[1]}/reactions"
+
+              def clear_reaction():
+                  for page in range(1, 101):
+                      batch = github("GET", f"{path}?per_page=100&page={page}", "list command reactions") or []
+                      for item in batch:
+                          if (item.get("id") == int(reaction[1]) and item.get("content") == "eyes"
+                                  and author(item, "github-actions[bot]", "Bot")):
+                              github("DELETE", f"{path}/{reaction[1]}", "delete command reaction")
+                              return
+                      if len(batch) < 100:
+                          return
+                  raise RuntimeError("Reaction pagination limit reached")
+
+              def collapse_receipt(node_id):
+                  # Cosmetic only: the reaction is already handled, and REST still returns a
+                  # collapsed receipt, so the rerun guard keeps working. Its text stays unchanged
+                  # because a fast command can finish before the startup job updates it.
+                  if not isinstance(node_id, str) or not node_id:
+                      print("::warning::Could not collapse the bridge receipt.")
+                      return
+                  query = ("mutation($id: ID!) { minimizeComment(input: {subjectId: $id, classifier: OUTDATED}) "
+                           "{ minimizedComment { isMinimized } } }")
+                  url = env.get("GITHUB_GRAPHQL_URL") or env["GITHUB_API_URL"] + "/graphql"
+                  try:
+                      code, data, _ = request("POST", url, env["GH_TOKEN"], {"query": query, "variables": {"id": node_id}})
+                      result = data.get("data") if isinstance(data, dict) and not data.get("errors") else None
+                      minimized = ((result or {}).get("minimizeComment") or {}).get("minimizedComment") or {}
+                      if code == 200 and minimized.get("isMinimized") is True:
+                          return
+                      # Never print API bodies; GraphQL errors arrive with HTTP 200.
+                      detail = f" (HTTP {int(code)})"
+                  except Exception:
+                      detail = ""
+                  print(f"::warning::Could not collapse the bridge receipt{detail}.")
+
+              clear_reaction()
+              collapse_receipt(receipt.get("node_id"))
+
+          def run():
+              try:
+                  main()
+              except GitHubError as error:
+                  raise RuntimeError(str(error)) from None
+              except Exception:
+                  raise RuntimeError("Could not clear the completed command reaction.") from None
+
+          if __name__ == "__main__":
+              run()
